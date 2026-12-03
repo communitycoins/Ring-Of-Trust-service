@@ -215,7 +215,8 @@ $defaultCoinProperties = [
     'rpcBlockVerbosity'=>false,
     'rpcBlockRepresentation'=>'hex',
     'transactionTimeBytes'=>0,
-    'transactionComment'=>false
+    'transactionComment'=>false,
+    'auxPowBit'=>true
 ];
 $coinSpecifications = [
     'LTC'=>['versionByte'=>48,'unitsPerCoin'=>100000000],
@@ -229,7 +230,8 @@ $coinSpecifications = [
     'RUBTC'=>['versionByte'=>0x00,'unitsPerCoin'=>100000000],
     'FJC'=>['versionByte'=>0x00,'unitsPerCoin'=>100000000],
     'BOLI'=>['versionByte'=>0x00,'unitsPerCoin'=>100000000],
-    'CESC'=>['versionByte'=>0x00,'unitsPerCoin'=>100000000]
+    'CESC'=>['versionByte'=>0x00,'unitsPerCoin'=>100000000],
+    'MAZA'=>['versionByte'=>50,'unitsPerCoin'=>100000000,'auxPowBit'=>false]
 ];
 function now(){return date('d-m-Y H:i');}
 function L($what){$extra="";if (($what!=".")&&(substr($what,-1)!="\n")){$extra="\n";}file_put_contents(ROOT."rot.log",$what.$extra,FILE_APPEND);echo $what.$extra;}
@@ -257,7 +259,7 @@ if (strpos($rpcport,":")>0) {list($rpchost,$rpcport)=explode(":",$rpcport);}
 $tikker=strtoupper($tikker);
 if (!isset($coinSpecifications[$tikker])) {die("Unsupported coin specification\n");}
 $coinProperties=array_merge($defaultCoinProperties,$coinSpecifications[$tikker]);
-if (!preg_match('/^10*$/',(string)$coinProperties['unitsPerCoin']) || !in_array($coinProperties['rpcBlockRepresentation'],['hex','decoded'],true) || !in_array($coinProperties['transactionTimeBytes'],[0,4],true) || !is_bool($coinProperties['transactionComment'])) {die("Unsupported coin specification\n");}
+if (!preg_match('/^10*$/',(string)$coinProperties['unitsPerCoin']) || !in_array($coinProperties['rpcBlockRepresentation'],['hex','decoded'],true) || !in_array($coinProperties['transactionTimeBytes'],[0,4],true) || !is_bool($coinProperties['transactionComment']) || !is_bool($coinProperties['auxPowBit'])) {die("Unsupported coin specification\n");}
 $versionByte=$coinProperties['versionByte'];
 $unitsPerCoin=$coinProperties['unitsPerCoin'];
 $coinDecimals=strlen((string)$unitsPerCoin)-1;
@@ -400,6 +402,7 @@ if (!$recovery){
 }
 
 $parser = new BlockParser();
+$parser->auxPowBit = $coinProperties['auxPowBit'];
 L("Race to the top ...\n");
 foreach (extractBlocksFromStream() as $entry) {
     /* Two situations are inter-twined:
@@ -2952,6 +2955,11 @@ function blockCanonicality($expectedBlockHash) {
 class StaleBlockException extends \RuntimeException {}
 
 class BlockParser { /* Unravels a binary block */
+    /* Some chains set block-version bit 8 for a reason other than AuxPoW
+       (Mazacoin sets every version bit on height 1535376). When the coin
+       declares auxPowBit=false the bit is ignored and the block is parsed as
+       a plain block. */
+    public $auxPowBit = true;
     private function waitForRpcRetry($seconds): void {
         $deadline=microtime(true)+max(1,(int)$seconds);
         do {
@@ -3068,7 +3076,7 @@ class BlockParser { /* Unravels a binary block */
                 'nonce' => $nonce
             ];
             $offset = 80; // Skip block header just for clarity
-            if ($version & (1 << 8)) {$this->skipAuxPowHeader($buffer, $offset);}
+            if ($this->auxPowBit && ($version & (1 << 8))) {$this->skipAuxPowHeader($buffer, $offset);}
 
             $txCountSize = 0;
             $txCount = $this->parseVarInt($buffer, $offset, $txCountSize);
