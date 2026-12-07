@@ -1,8 +1,13 @@
 <?php
-/* [CC-WALLET_ROT-SUPPORT-201]
-ROT 0.8.15 decoded-block reorganisation recovery and registration version reporting.
-Base: - Derived from CC-WALLET_ROT-SUPPORT-147 / CC-ROT_0_8-14
+/* [CC-ROT MAZAcoin-002]
+ROT 0.8.16 with MAZA-specific block-version handling.
+Base: - Derived from CC-ROT MAZAcoin-001
+      - ROT 0.8.15 decoded-block reorganisation recovery and registration version reporting.
 Changes:
+- [CC-ROT MAZAcoin-002] Ignore version bit 8 on MAZA, including mainnet block 1535376
+- [CC-ROT MAZAcoin-001] Add MAZA and correct the CESC and RUBTC P2PKH versions
+- Parse RUBTC staking outpoints and block signatures on disk and request full headers from Core
+- Match RUBTC Core's historical and signed block hash rules
 - [CC-WALLET_ROT-SUPPORT-201] Recheck decoded RPC blocks when a transaction disappears during parsing
 - Discard an uncommitted orphaned block and refetch the same height without terminating ROT
 - Confirm decoded-block canonicality before committing parsed transactions
@@ -175,7 +180,7 @@ if ($corePath===$rotPath || strpos($rotPrefix,$corePrefix)===0 || strpos($corePr
 }
 $datadir=$corePath;
 $rotDataDir=$rotPath;
-define ("VERSION","0.8.15");
+define ("VERSION","0.8.16");
 define ("BLOCK_RPC_TIMEOUT",2);
 define ("BLOCK_RPC_RECOVERY_LIMIT",30);
 define ("MAX_PUBS",51);
@@ -214,6 +219,8 @@ $alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 $defaultCoinProperties = [
     'rpcBlockVerbosity'=>false,
     'rpcBlockRepresentation'=>'hex',
+    'auxPowBit'=>true,
+    'rubtcBlockHeader'=>false,
     'transactionTimeBytes'=>0,
     'transactionComment'=>false
 ];
@@ -225,11 +232,12 @@ $coinSpecifications = [
     'EFL'=>['versionByte'=>48,'unitsPerCoin'=>100000000],
     'AUR'=>['versionByte'=>23,'unitsPerCoin'=>100000000],
     'PAK'=>['versionByte'=>0x37,'unitsPerCoin'=>100000000,'rpcBlockRepresentation'=>'decoded','transactionTimeBytes'=>4],
+    'MAZA'=>['versionByte'=>0x32,'unitsPerCoin'=>100000000,'auxPowBit'=>false],
     'SLG'=>['versionByte'=>0x00,'unitsPerCoin'=>100000000],
-    'RUBTC'=>['versionByte'=>0x00,'unitsPerCoin'=>100000000],
+    'RUBTC'=>['versionByte'=>0x66,'unitsPerCoin'=>100000000,'rpcBlockVerbosity'=>3,'rubtcBlockHeader'=>true],
     'FJC'=>['versionByte'=>0x00,'unitsPerCoin'=>100000000],
     'BOLI'=>['versionByte'=>0x00,'unitsPerCoin'=>100000000],
-    'CESC'=>['versionByte'=>0x00,'unitsPerCoin'=>100000000]
+    'CESC'=>['versionByte'=>0x1c,'unitsPerCoin'=>100000000]
 ];
 function now(){return date('d-m-Y H:i');}
 function L($what){$extra="";if (($what!=".")&&(substr($what,-1)!="\n")){$extra="\n";}file_put_contents(ROOT."rot.log",$what.$extra,FILE_APPEND);echo $what.$extra;}
@@ -257,7 +265,7 @@ if (strpos($rpcport,":")>0) {list($rpchost,$rpcport)=explode(":",$rpcport);}
 $tikker=strtoupper($tikker);
 if (!isset($coinSpecifications[$tikker])) {die("Unsupported coin specification\n");}
 $coinProperties=array_merge($defaultCoinProperties,$coinSpecifications[$tikker]);
-if (!preg_match('/^10*$/',(string)$coinProperties['unitsPerCoin']) || !in_array($coinProperties['rpcBlockRepresentation'],['hex','decoded'],true) || !in_array($coinProperties['transactionTimeBytes'],[0,4],true) || !is_bool($coinProperties['transactionComment'])) {die("Unsupported coin specification\n");}
+if (!preg_match('/^10*$/',(string)$coinProperties['unitsPerCoin']) || !in_array($coinProperties['rpcBlockRepresentation'],['hex','decoded'],true) || !in_array($coinProperties['transactionTimeBytes'],[0,4],true) || !is_bool($coinProperties['transactionComment']) || !is_bool($coinProperties['auxPowBit'])) {die("Unsupported coin specification\n");}
 $versionByte=$coinProperties['versionByte'];
 $unitsPerCoin=$coinProperties['unitsPerCoin'];
 $coinDecimals=strlen((string)$unitsPerCoin)-1;
@@ -401,7 +409,7 @@ if (!$recovery){
 
 $parser = new BlockParser();
 L("Race to the top ...\n");
-foreach (extractBlocksFromStream() as $entry) {
+foreach (extractBlocksFromStream($parser) as $entry) {
     /* Two situations are inter-twined:
        raceToTheTop=true : truth about the chain block-sequence is in hashMap. $entry['id'] is the block height; No fork-blocks will appear
                            Blocks received out of sequence are stored in $blockbuffer
@@ -1275,8 +1283,8 @@ function handleSocketLine($request) {
 function reverseHex(string $hex): string {
     return implode('', array_reverse(str_split($hex, 2)));
 }
-function computeBlockHash(string $header80): string {
-    return reverseHex(bin2hex(hash('sha256', hash('sha256', $header80, true), true)));
+function computeBlockHash(string $header): string {
+    return reverseHex(bin2hex(hash('sha256', hash('sha256', $header, true), true)));
 }
 
 /**
@@ -1288,7 +1296,7 @@ function computeBlockHash(string $header80): string {
  * If all client-requests are handled it tails the blk*.dat stream.
  *
  */
-function extractBlocksFromStream(): Generator {
+function extractBlocksFromStream(BlockParser $parser): Generator {
     global $RPC,$BLOCKINDEX,$raceToTheTop,$orphan,$blkvalid,$parseContext,$fullBackup,$height,$blockFiles,$coinProperties;
 
     $coreFailure=false;
@@ -1337,9 +1345,8 @@ function extractBlocksFromStream(): Generator {
                     throw new \Exception("Incomplete block at offset {$parseContext['offset']} in file $currentFile");
                 }
 
-                $header        = substr($blockData, 0, 80);
-                $blockHash     = computeBlockHash($header);
-                $prevBlockHash = bin2hex(strrev(substr($header, 4, 32)));
+                $blockHash     = $parser->getBlockHash($blockData);
+                $prevBlockHash = bin2hex(strrev(substr($blockData, 4, 32)));
                 $newHeight     = $BLOCKINDEX->hashMap[$blockHash] ?? null;
                 if ($newHeight==0) {continue;} // skip genesis block
                 if (is_null($newHeight)) {
@@ -3022,8 +3029,29 @@ class BlockParser { /* Unravels a binary block */
             $this->waitForRpcRetry($wait);
         }
     }
+    private function rubtcHeaderLength(string $buffer): int {
+        // The 80-byte prefix is followed by a 36-byte stake outpoint and a CompactSize signature.
+        $offset=116;
+        $signatureLength=$this->readVarInt($buffer,$offset);
+        $this->requireBytes($buffer,$offset,$signatureLength,'RUBTC block signature');
+        return $offset+$signatureLength;
+    }
+    public function getBlockHash(string $buffer): string {
+        global $coinProperties;
+        $headerLength=80;
+        if ($coinProperties['rubtcBlockHeader']) {
+            $fullHeaderLength=$this->rubtcHeaderLength($buffer);
+            $version=unpack('V',substr($buffer,0,4))[1];
+            $nonce=unpack('V',substr($buffer,76,4))[1];
+            $nullStake=str_repeat("\x00",32).str_repeat("\xff",4);
+            $hasStake=substr($buffer,80,36)!==$nullStake;
+            // Core hashes the full header for PoS and for zero-nonce blocks after version 1.
+            if ($hasStake || ($version!==1 && $nonce===0)) {$headerLength=$fullHeaderLength;}
+        }
+        return computeBlockHash(substr($buffer,0,$headerLength));
+    }
     public function getBlock($buffer,$expectedBlockHash=''): array {
-        global $height,$RPC;
+        global $height,$RPC,$coinProperties;
         $skipped=0;
         $transactions = [];
         if (is_array ($buffer)) { // decoded json
@@ -3046,29 +3074,16 @@ class BlockParser { /* Unravels a binary block */
             $this->requireCanonicalBlock($expectedBlockHash);
         } else {
             $this->requireBytes($buffer,0,80,'block header');
-            $offset = 0;
-            $version = unpack("V", substr($buffer, $offset, 4))[1];
-            $offset += 4;
-            $prevBlock = strrev(substr($buffer, $offset, 32));
-            $offset += 32;
-            $merkleRoot = strrev(substr($buffer, $offset, 32));
-            $offset += 32;
-            $timestamp = unpack("V", substr($buffer, $offset, 4))[1];
-            $offset += 4;
-            $bits = unpack("V", substr($buffer, $offset, 4))[1];
-            $offset += 4;
-            $nonce = unpack("V", substr($buffer, $offset, 4))[1];
-            $offset += 4;
-            $header = [
-                'version' => $version,
-                'prevBlock' => bin2hex($prevBlock),
-                'merkleRoot' => bin2hex($merkleRoot),
-                'timestamp' => $timestamp,
-                'bits' => $bits,
-                'nonce' => $nonce
-            ];
-            $offset = 80; // Skip block header just for clarity
-            if ($version & (1 << 8)) {$this->skipAuxPowHeader($buffer, $offset);}
+            if ($coinProperties['rubtcBlockHeader']) {
+                $offset=$this->rubtcHeaderLength($buffer);
+                if ($expectedBlockHash!=='' && $this->getBlockHash($buffer)!==$expectedBlockHash) {
+                    throw new \UnexpectedValueException("RUBTC block hash mismatch at height $height");
+                }
+            } else {
+                $version=unpack('V',substr($buffer,0,4))[1];
+                $offset=80;
+                if ($coinProperties['auxPowBit'] && ($version & (1 << 8))) {$this->skipAuxPowHeader($buffer,$offset);}
+            }
 
             $txCountSize = 0;
             $txCount = $this->parseVarInt($buffer, $offset, $txCountSize);
